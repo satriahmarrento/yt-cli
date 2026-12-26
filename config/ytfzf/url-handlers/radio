@@ -1,8 +1,21 @@
 #!/usr/bin/env sh
 # Custom ytfzf URL Handler: radio
-# Memuat full YouTube Mix (Radio) playlist & mengaktifkan tombol next/prev
+# Memuat full YouTube Music Mix (Radio) playlist & mengaktifkan tombol next/prev
 
 IFS='	' read -r ytdl_pref is_audio_only is_detach video_pref audio_pref url_handler_opts
+
+# Single YouTube Music pick: use the fast InnerTube radio engine (no yt-dlp).
+if [ "$#" -eq 1 ] && [ "${is_audio_only:-1}" -eq 1 ]; then
+	case "$1" in
+		*music.youtube.com/watch*v=*|*youtube.com/watch*v=*)
+			video_id="${1#*v=}"
+			video_id="${video_id%%&*}"
+			if [ -n "$video_id" ]; then
+				exec python3 "$HOME/.config/ytfzf/lib/ytm_radio.py" "$video_id" 20
+			fi
+			;;
+	esac
+fi
 
 for url in "$@"; do
 	video_id=""
