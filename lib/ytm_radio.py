@@ -11,6 +11,7 @@ Keys (active while playing):
 
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,12 +38,13 @@ KEYS_PATH = os.path.join(CONFIG_DIR, "radio-keys.conf")
 FEEDBACK = os.path.join(LIB_DIR, "feedback.sh")
 
 CACHE_TTL = 900
-VISITOR_TTL = 7 * 86400
+VISITOR_TTL = 30 * 60
 CLIENT_VERSION = "1.20261117.06.00"
 USER_AGENT = ("Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
 FORMATS = ["251", "140", "250", "249", "234", "233", "139"]
 PREFETCH_AHEAD = 3
+MPV_AHEAD = 3
 CACHE_LOCK = threading.Lock()
 MOOD_RE = re.compile(r"^(lofi|chill|hiphop|hip hop|rock|jazz|pop|rap|mood|mix)(\s|$)", re.I)
 
@@ -63,7 +66,7 @@ PLAYER_CONTEXT = {"client": {
     "userAgent": PLAYER_UA, "osName": "visionOS", "osVersion": "26.5.23O471",
     "hl": "en", "gl": "US",
 }}
-_VISITOR = {"value": None}
+_VISITOR = {"value": None, "ts": 0.0}
 _VISITOR_LOCK = threading.Lock()
 
 
@@ -128,6 +131,56 @@ def fetch_queue(seed_id, limit=20):
     return queue
 
 
+def recent_track_ids(limit=120):
+    """Return recent history IDs without loading the whole history file."""
+    path = os.path.join(CONFIG_DIR, "history.jsonl")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            rows = deque(handle, maxlen=limit)
+        return {json.loads(row).get("id") for row in rows if row.strip()}
+    except Exception:
+        return set()
+
+
+def filter_banned(rows, banned, seen=()):
+    """Never enqueue a banned track; de-duplicate the batch and session."""
+    blocked = set(banned) | set(seen)
+    result = []
+    for row in rows:
+        video_id = row.get("id")
+        if video_id and video_id not in blocked:
+            blocked.add(video_id)
+            result.append(row)
+    return result
+
+
+def rank_recommendations(rows, preferences, recent=(), previous_artist=""):
+    """Taste-weighted shuffle: liked artists rise, recent plays and repeats fall."""
+    now = time.time()
+    recent = set(recent)
+    candidates = list(rows)
+    fresh = [row for row in candidates if row["id"] not in recent]
+    if fresh:
+        candidates = fresh
+
+    ordered = []
+    while candidates:
+        scores = []
+        for row in candidates:
+            value = prefs.score_track(row, preferences, now)
+            artist = (row.get("artist") or "").strip().lower()
+            if previous_artist and artist and artist == previous_artist.lower():
+                value -= 45
+            scores.append(value)
+        floor = min(scores)
+        weights = [max(1.0, score - floor + 1.0) for score in scores]
+        index = random.choices(range(len(candidates)), weights=weights, k=1)[0]
+        row = candidates.pop(index)
+        ordered.append(row)
+        previous_artist = row.get("artist") or previous_artist
+    return ordered
+
+
 # -------------------------------------------------------------- media lookup
 
 def _cache_load():
@@ -161,18 +214,22 @@ def _cache_store(video_id, url, meta=None):
 def get_visitor(force=False):
     """Cached anonymous visitorData token; fetched from the homepage if absent."""
     with _VISITOR_LOCK:
-        if not force and _VISITOR["value"]:
+        now = time.time()
+        if (not force and _VISITOR["value"]
+                and now - _VISITOR.get("ts", 0) < VISITOR_TTL):
             return _VISITOR["value"]
+        saved = {}
+        try:
+            with open(VISITOR_PATH, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+        except Exception:
+            saved = {}
         if not force:
-            try:
-                with open(VISITOR_PATH, "r", encoding="utf-8") as handle:
-                    saved = json.load(handle)
-                if (time.time() - saved.get("ts", 0) < VISITOR_TTL
-                        and saved.get("value")):
-                    _VISITOR["value"] = saved["value"]
-                    return _VISITOR["value"]
-            except Exception:
-                pass
+            value = saved.get("value")
+            if (value and now - saved.get("ts", 0) < VISITOR_TTL):
+                _VISITOR["value"] = value
+                _VISITOR["ts"] = saved.get("ts", now)
+                return value
         value = None
         try:
             req = Request(PAGE_URL, headers={"User-Agent": PLAYER_UA,
@@ -184,15 +241,24 @@ def get_visitor(force=False):
         except Exception:
             value = None
         if value:
+            previous = _VISITOR.get("value") or saved.get("value")
             _VISITOR["value"] = value
+            _VISITOR["ts"] = now
             try:
                 os.makedirs(CONFIG_DIR, exist_ok=True)
                 tmp = VISITOR_PATH + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as handle:
-                    json.dump({"value": value, "ts": time.time()}, handle)
+                    json.dump({"value": value, "ts": now}, handle)
                 os.replace(tmp, VISITOR_PATH)
             except Exception:
                 pass
+            if previous and previous != value:
+                # URLs signed for an older visitor token can be rejected by
+                # googlevideo with HTTP 403; drop cached URLs from that token.
+                try:
+                    os.unlink(CACHE_PATH)
+                except OSError:
+                    pass
         return value
 
 
@@ -511,7 +577,11 @@ def seed_from_query(query):
     if not rows:
         print("Tidak ada hasil untuk: " + query, file=sys.stderr)
         return None, None
-    row = rows[0]
+    banned = set(prefs.load().get("banned", []))
+    row = next((candidate for candidate in rows if candidate["id"] not in banned), None)
+    if row is None:
+        print("Tidak ada hasil untuk: " + query, file=sys.stderr)
+        return None, None
     write_current({"id": row["id"], "title": row.get("title", ""),
                    "artist": row.get("artist", ""), "duration": ""})
     return row["id"], row
@@ -523,9 +593,9 @@ def main():
         print("usage: ytm_radio.py SEED_ID [LIMIT] | --query QUERY", file=sys.stderr)
         return 2
 
-    # Warm the visitor token in parallel with the search so the first player
-    # request can fire the moment the seed id is known.
-    threading.Thread(target=get_visitor, daemon=True).start()
+    # Warm a fresh visitor token in parallel with the search so the first
+    # player request can fire the moment the seed id is known.
+    threading.Thread(target=get_visitor, kwargs={"force": True}, daemon=True).start()
 
     exact_row = None
     if args[0] == "--query":
@@ -553,6 +623,11 @@ def main():
 
     acquire_single_instance()
     try:
+        preferences = prefs.load()
+        if seed_id in set(preferences.get("banned", [])):
+            print("Seed ini ada di daftar ban; unban dulu untuk memutarnya.", file=sys.stderr)
+            return 1
+
         # Start the slow queue fetch and the first URL lookup concurrently,
         # and bring mpv up while both are in flight.
         queue_box = {}
@@ -563,8 +638,7 @@ def main():
             except Exception:
                 queue_box["rows"] = []
 
-        tq = threading.Thread(target=load_queue, daemon=True)
-        tq.start()
+        threading.Thread(target=load_queue, daemon=True).start()
 
         url_box = {}
 
@@ -612,75 +686,125 @@ def main():
         print("Tekan: y = like   x = dislike   b = ban   q = keluar", flush=True)
         player.play(first_url, label_for(first))
         entries = [first]
-
-        # Prefetch ahead so a track never starts by waiting on yt-dlp.
         ready = []
-        ready_lock = threading.Lock()
+        ready_condition = threading.Condition()
+        entries_lock = threading.Lock()
+        session_ids = {seed_id}
+        session_history = deque([seed_id], maxlen=200)
+        recent_ids = recent_track_ids()
+        last_artist = first.get("artist", "")
 
-        def prefetch(tail):
-            for track in tail:
-                if player.proc.poll() is not None:
-                    break
-                while True:
-                    with ready_lock:
-                        pending = len(ready)
-                    if pending < PREFETCH_AHEAD or player.proc.poll() is not None:
-                        break
-                    time.sleep(0.2)
-                url = resolve_url(track["id"])
-                if url:
-                    with ready_lock:
-                        ready.append((track, url))
+        def player_alive():
+            return player.proc.poll() is None
 
-        def feeder(tail):
-            threading.Thread(target=prefetch, args=(tail,), daemon=True).start()
-            sent = 0
-            while player.proc.poll() is None:
-                item = None
-                with ready_lock:
-                    if ready:
-                        item = ready.pop(0)
-                if item is None:
-                    time.sleep(0.2)
+        def prefetch():
+            nonlocal last_artist, session_ids
+            cursor = seed_id
+            empty_batches = 0
+            while player_alive():
+                preferences = prefs.load()
+                banned = set(preferences.get("banned", []))
+                try:
+                    candidates = fetch_queue(cursor, limit)
+                except Exception:
+                    candidates = []
+                candidates = filter_banned(candidates, banned, session_ids)
+
+                if not candidates:
+                    empty_batches += 1
+                    if empty_batches >= 2:
+                        # Cycle from the original seed but retain a cooldown for
+                        # recently played IDs; a YTM queue should never end a session.
+                        cursor = seed_id
+                        session_ids = set(list(session_history)[-30:])
+                        empty_batches = 0
+                    time.sleep(2)
                     continue
+
+                empty_batches = 0
+                ordered = rank_recommendations(
+                    candidates, preferences, recent_ids, last_artist
+                )
+                queued = False
+                for track in ordered:
+                    if not player_alive():
+                        return
+                    while player_alive():
+                        with ready_condition:
+                            if len(ready) < PREFETCH_AHEAD:
+                                break
+                            ready_condition.wait(timeout=0.5)
+                    if not player_alive():
+                        return
+
+                    # The ban list may have changed while yt-dlp was resolving.
+                    if track["id"] in set(prefs.load().get("banned", [])):
+                        continue
+                    url = resolve_url(track["id"])
+                    if not url:
+                        continue
+                    with ready_condition:
+                        ready.append((track, url))
+                        ready_condition.notify_all()
+                    session_ids.add(track["id"])
+                    session_history.append(track["id"])
+                    last_artist = track.get("artist", "")
+                    cursor = track["id"]
+                    queued = True
+
+                if not queued:
+                    cursor = seed_id
+                    time.sleep(1)
+
+        def feeder():
+            while player_alive():
+                pos = player.query(player.sock, "playlist-pos")
+                count = player.query(player.sock, "playlist-count")
+                pending = count - pos - 1 if isinstance(count, int) and isinstance(pos, int) else 0
+                if pending >= MPV_AHEAD:
+                    time.sleep(0.3)
+                    continue
+
+                with ready_condition:
+                    if not ready:
+                        ready_condition.wait(timeout=0.5)
+                        continue
+                    item = ready.pop(0)
+                    ready_condition.notify_all()
                 track, url = item
+                if track["id"] in set(prefs.load().get("banned", [])):
+                    continue
                 if player.append(url, label_for(track)):
-                    entries.append(track)
-                    sent += 1
-                if sent >= len(tail):
-                    break
-            # Everything queued: stay alive while mpv plays the rest.
+                    with entries_lock:
+                        entries.append(track)
 
-        def start_queue():
-            tq.join()
-            qrows = queue_box.get("rows") or []
-            queue = qrows if qrows else [first]
-            queue = [row for row in queue if row.get("id") != seed_id]
-            queue.insert(0, first)
-            if len(queue) > 1:
-                # Remove seed/near-duplicates from the shuffle and keep it first.
-                queue = [first] + [row for row in queue[1:] if row.get("id") != seed_id][:limit - 1]
-            if not first.get("title"):
-                seed_row = next((r for r in qrows if r.get("id") == seed_id), None)
-                if seed_row:
-                    for key in ("title", "artist", "duration"):
-                        first[key] = seed_row.get(key, "")
-                    if player.proc.poll() is None:
-                        player.command("set_property", "force-media-title", label_for(first))
-            feeder(queue[1:])
-
-        threading.Thread(target=start_queue, daemon=True).start()
+        threading.Thread(target=prefetch, daemon=True).start()
+        threading.Thread(target=feeder, daemon=True).start()
 
         def monitor():
             sock = Mpv._connect(timeout=20)
             last = None
-            while player.proc.poll() is None:
+            while player_alive():
                 pos = player.query(sock, "playlist-pos")
-                if isinstance(pos, int) and pos != last and 0 <= pos < len(entries):
+                with entries_lock:
+                    entry_count = len(entries)
+                if isinstance(pos, int) and pos != last and 0 <= pos < entry_count:
                     last = pos
-                    track = entries[pos]
+                    with entries_lock:
+                        track = entries[pos]
                     write_current(track)
                     log_play(track)
+
+                # If a song is banned during playback, remove it from mpv's
+                # already-appended upcoming queue as well as future batches.
+                banned = set(prefs.load().get("banned", []))
+                if isinstance(pos, int):
+                    with entries_lock:
+                        remove = [i for i in range(len(entries) - 1, pos, -1)
+                                  if entries[i].get("id") in banned]
+                        for index in remove:
+                            player.command("playlist-remove", index)
+                            entries.pop(index)
                 time.sleep(0.4)
 
         threading.Thread(target=monitor, daemon=True).start()

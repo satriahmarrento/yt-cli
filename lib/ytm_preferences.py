@@ -194,6 +194,11 @@ def pick_seed(query):
     if not candidates:
         return None
 
+    banned = set(data.get("banned", []))
+    candidates = [row for row in candidates if row["id"] not in banned]
+    if not candidates:
+        return None
+
     seen, pool = set(), []
     for row in candidates:
         if row["id"] not in seen:
@@ -209,6 +214,13 @@ def pick_seed(query):
     track = data["tracks"].setdefault(chosen["id"], {})
     track.update({"title": chosen["title"], "artist": chosen["artist"]})
     save(data)
+    try:
+        tmp = CURRENT_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump({**chosen, "duration": ""}, handle, ensure_ascii=False)
+        os.replace(tmp, CURRENT_PATH)
+    except Exception:
+        pass
     return chosen["id"]
 
 
@@ -293,7 +305,10 @@ def main(argv):
             return 1
         if not rows:
             return 1
-        row = rows[0]
+        banned = set(load().get("banned", []))
+        row = next((candidate for candidate in rows if candidate["id"] not in banned), None)
+        if row is None:
+            return 1
         print(json.dumps(row, ensure_ascii=False))
         return 0
 

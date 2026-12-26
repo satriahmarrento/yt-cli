@@ -5,8 +5,9 @@ Pemutar YouTube Music / YouTube Audio/Video di terminal dengan fitur **Radio / M
 ## ✨ Fitur
 - **YouTube Music Default**: Hasil pencarian lagu/resmi lebih relevan (bukan video random).
 - **Audio Only Mode (`-m`)**: Streaming musik hemat kuota & tanpa jendela video.
-- **Spotify-Style Autoplay (`ytr`)**: Pilih 1 lagu, otomatis putar 20 lagu rekomendasi (*related tracks*) tanpa henti.
-- **Smart Instant Autoplay (`ytra`)**: Pilih seed secara weighted random dari hasil YTM, hindari lagu/artist yang sering diulang, dan belajar dari like/dislike/ban.
+- **Radio Autoplay (`ytr`)**: Pilih lagu dari menu untuk memulai radio YouTube Music.
+- **Smart Instant Radio (`ytra`)**: Lagu spesifik diputar dulu, lalu queue terus diisi rekomendasi yang diacak berdasarkan like/dislike dan riwayat.
+- **Bans Dihormati**: Lagu yang diban tidak dimasukkan ke queue; ban saat lagu berjalan juga menghapusnya dari antrean berikutnya.
 - **Like / Dislike Saat Memutar**: Tekan `y` untuk like, `x` untuk dislike, `b` untuk ban — algoritma langsung menyesuaikan artist yang kamu suka.
 - **Judul Lagu**: Setiap lagu menampilkan `▶ Judul — Artist` di terminal.
 - **Data Lokal**: Preferensi disimpan di `~/.config/ytfzf/preferences.json`; riwayat lengkap disimpan di `history.jsonl`.
