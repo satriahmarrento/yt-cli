@@ -301,7 +301,7 @@ class Mpv:
 
         cmd = [shutil.which("mpv") or "mpv",
                "--no-video", "--idle=yes", "--no-resume-playback",
-               "--volume=50", "--cache=yes", "--cache-secs=5",
+               "--volume=75", "--cache=yes", "--cache-secs=5",
                "--demuxer-readahead-secs=10", "--network-timeout=20",
                "--input-ipc-server=" + IPC_PATH, "--input-terminal=yes",
                "--term-playing-msg=▶ ${media-title}"]
