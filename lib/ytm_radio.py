@@ -26,6 +26,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ytm_preferences as prefs  # noqa: E402  (local module in ~/.config/ytfzf/lib)
+import ytm_control  # noqa: E402
 
 CONFIG_DIR = os.path.expanduser("~/.config/ytfzf")
 LIB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +36,7 @@ CACHE_PATH = os.path.join(CONFIG_DIR, "url_cache.json")
 VISITOR_PATH = os.path.join(CONFIG_DIR, "visitor.json")
 CURRENT_PATH = os.path.join(CONFIG_DIR, "current.json")
 KEYS_PATH = os.path.join(CONFIG_DIR, "radio-keys.conf")
+CONTROL_PATH = os.path.join(CONFIG_DIR, "control.json")
 FEEDBACK = os.path.join(LIB_DIR, "feedback.sh")
 
 CACHE_TTL = 900
@@ -561,6 +563,90 @@ def label_for(track):
     return f"{title} — {artist}" if artist else title
 
 
+class RadioControl:
+    """Adapter between the phone web remote and the active mpv playlist."""
+    ACTIONS = ("toggle", "next", "prev", "like", "dislike", "skip", "ban", "stop")
+
+    def __init__(self, player, entries, entries_lock):
+        self.player = player
+        self.entries = entries
+        self.entries_lock = entries_lock
+
+    def _pos(self):
+        pos = self.player.query(self.player.sock, "playlist-pos")
+        return pos if isinstance(pos, int) else None
+
+    def current(self):
+        pos = self._pos()
+        if pos is None:
+            return None
+        with self.entries_lock:
+            if 0 <= pos < len(self.entries):
+                return dict(self.entries[pos])
+        return None
+
+    def state(self):
+        track = self.current() or {}
+        return {
+            "id": track.get("id", ""),
+            "title": track.get("title", "") or track.get("id", ""),
+            "artist": track.get("artist", ""),
+            "position": self.player.query(self.player.sock, "time-pos") or 0.0,
+            "duration": self.player.query(self.player.sock, "duration") or 0.0,
+            "paused": bool(self.player.query(self.player.sock, "pause")),
+        }
+
+    def action(self, name):
+        if name not in self.ACTIONS:
+            return {"ok": False, "message": "Aksi tidak dikenal"}
+        if name == "toggle":
+            self.player.command("cycle", "pause")
+            return {"ok": True}
+        if name == "next":
+            self.player.command("playlist-next", "force")
+            return {"ok": True}
+        if name == "prev":
+            self.player.command("playlist-prev", "force")
+            return {"ok": True}
+        if name == "stop":
+            self.player.command("quit")
+            return {"ok": True, "message": "ytra dihentikan"}
+        track = self.current()
+        if not track:
+            return {"ok": False, "message": "Tidak ada lagu yang diputar"}
+        prefs.log_event(name, track.get("id", ""), track.get("title", ""),
+                        track.get("artist", ""))
+        if name == "ban":
+            self.player.command("playlist-next", "force")
+            return {"ok": True, "message": "Diban — lanjut lagu berikutnya"}
+        return {"ok": True, "message": {
+            "like": "Disukai ❤",
+            "dislike": "Tidak suka 👎",
+            "skip": "Dilewati ⏭",
+        }.get(name, name)}
+
+
+def write_control_url(url):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = CONTROL_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump({"pid": os.getpid(), "url": url}, handle)
+        os.replace(tmp, CONTROL_PATH)
+    except Exception:
+        pass
+
+
+def clear_control_url():
+    try:
+        with open(CONTROL_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if data.get("pid") == os.getpid():
+            os.unlink(CONTROL_PATH)
+    except Exception:
+        pass
+
+
 # --------------------------------------------------------------------- main
 
 def seed_from_query(query):
@@ -611,6 +697,7 @@ def main():
         seed_id = args[0]
         limit = int(args[1]) if len(args) > 1 else 20
     player = None
+    server = None
 
     def _shutdown(signum, frame):
         raise SystemExit(0)
@@ -693,6 +780,16 @@ def main():
         session_history = deque([seed_id], maxlen=200)
         recent_ids = recent_track_ids()
         last_artist = first.get("artist", "")
+
+        control = RadioControl(player, entries, entries_lock)
+        try:
+            port = int(os.environ.get("YTM_CONTROL_PORT", "8765"))
+            server = ytm_control.start_server(control, port=port)
+            control_url = f"http://127.0.0.1:{server.server_port}"
+            write_control_url(control_url)
+            print(f"📱 Kontrol HP: {control_url}", flush=True)
+        except Exception as exc:
+            print(f"⚠ Kontrol HP tidak aktif: {exc}", flush=True)
 
         def player_alive():
             return player.proc.poll() is None
@@ -814,6 +911,13 @@ def main():
     except SystemExit:
         return 0
     finally:
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        clear_control_url()
         if player is not None:
             player.terminate()
         release_single_instance()
