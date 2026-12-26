@@ -788,6 +788,10 @@ def main():
             control_url = f"http://127.0.0.1:{server.server_port}"
             write_control_url(control_url)
             print(f"📱 Kontrol HP: {control_url}", flush=True)
+            if os.environ.get("YTR_NO_BROWSER") != "1" and shutil.which("am"):
+                subprocess.Popen(
+                    ["am", "start", "-a", "android.intent.action.VIEW", "-d", control_url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as exc:
             print(f"⚠ Kontrol HP tidak aktif: {exc}", flush=True)
 
