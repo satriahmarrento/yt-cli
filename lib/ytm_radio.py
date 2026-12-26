@@ -565,7 +565,7 @@ def label_for(track):
 
 class RadioControl:
     """Adapter between the phone web remote and the active mpv playlist."""
-    ACTIONS = ("toggle", "next", "prev", "like", "dislike", "skip", "ban", "stop")
+    ACTIONS = ("toggle", "play", "pause", "next", "prev", "like", "dislike", "skip", "ban", "stop")
 
     def __init__(self, player, entries, entries_lock):
         self.player = player
@@ -601,6 +601,9 @@ class RadioControl:
             return {"ok": False, "message": "Aksi tidak dikenal"}
         if name == "toggle":
             self.player.command("cycle", "pause")
+            return {"ok": True}
+        if name in ("play", "pause"):
+            self.player.command("set_property", "pause", name == "pause")
             return {"ok": True}
         if name == "next":
             self.player.command("playlist-next", "force")

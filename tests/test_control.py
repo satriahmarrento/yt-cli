@@ -31,6 +31,8 @@ class FakePlayer:
         self.commands.append(args)
         if args == ("cycle", "pause"):
             self.props["pause"] = not self.props["pause"]
+        elif args[:2] == ("set_property", "pause"):
+            self.props["pause"] = bool(args[2])
         return True
 
 
@@ -53,7 +55,8 @@ class ControlServerTests(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{server.server_port}"
             page = urllib.request.urlopen(base + "/").read().decode()
-            for marker in ("toggle", "prev", "next", "like", "dislike", "ban"):
+            for marker in ("toggle", "prev", "next", "like", "dislike", "ban",
+                           "mediaSession", "setActionHandler", "MediaMetadata", "/art/"):
                 self.assertIn(marker, page)
 
             state = json.loads(urllib.request.urlopen(base + "/state").read())
@@ -62,6 +65,11 @@ class ControlServerTests(unittest.TestCase):
             result = json.loads(urllib.request.urlopen(base + "/action/next").read())
             self.assertEqual(result["ok"], True)
             self.assertEqual(controller.calls, ["next"])
+
+            with mock.patch.object(ytm_control, "fetch_art", return_value=b"\xff\xd8jpeg"):
+                with urllib.request.urlopen(base + "/art/abc123.jpg") as art:
+                    self.assertEqual(art.status, 200)
+                    self.assertEqual(art.headers.get_content_type(), "image/jpeg")
 
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(base + "/action/nope")
@@ -87,6 +95,12 @@ class RadioControlTests(unittest.TestCase):
     def test_transport_actions(self):
         self.control.action("toggle")
         self.assertEqual(self.player.commands[-1], ("cycle", "pause"))
+        self.control.action("pause")
+        self.assertEqual(self.player.commands[-1], ("set_property", "pause", True))
+        self.assertTrue(self.player.props["pause"])
+        self.control.action("play")
+        self.assertEqual(self.player.commands[-1], ("set_property", "pause", False))
+        self.assertFalse(self.player.props["pause"])
         self.control.action("next")
         self.assertEqual(self.player.commands[-1], ("playlist-next", "force"))
         self.control.action("prev")

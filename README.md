@@ -9,7 +9,7 @@ Pemutar YouTube Music / YouTube Audio/Video di terminal dengan fitur **Radio / M
 - **Smart Instant Radio (`ytra`)**: Lagu spesifik diputar dulu, lalu queue terus diisi rekomendasi yang diacak berdasarkan like/dislike dan riwayat.
 - **Bans Dihormati**: Lagu yang diban tidak dimasukkan ke queue; ban saat lagu berjalan juga menghapusnya dari antrean berikutnya.
 - **Like / Dislike Saat Memutar**: Tekan `y` untuk like, `x` untuk dislike, `b` untuk ban — algoritma langsung menyesuaikan artist yang kamu suka.
-- **Kontrol dari HP**: `ytra` otomatis membuka halaman kontrol di browser HP (`http://127.0.0.1:8765`) dengan tombol ⏮ ⏯ ⏭, ❤, 👎, 🚫, dan ⏹. Jalankan `ytm-control` untuk membukanya lagi, atau `YTR_NO_BROWSER=1 ytra ...` untuk mematikan auto-open.
+- **Kontrol dari HP**: `ytra` otomatis membuka halaman kontrol di browser HP (`http://127.0.0.1:8765`) dengan cover, progress, tombol putar/jeda/next/prev, like/dislike/ban, dan dukungan Media Session Chrome (kontrol di notifikasi/lock screen). Jalankan `ytm-control` untuk membukanya lagi, atau `YTR_NO_BROWSER=1 ytra ...` untuk mematikan auto-open.
 - **Judul Lagu**: Setiap lagu menampilkan `▶ Judul — Artist` di terminal.
 - **Data Lokal**: Preferensi disimpan di `~/.config/ytfzf/preferences.json`; riwayat lengkap disimpan di `history.jsonl`.
 - **Low-Latency Mix**: URL stream di-resolve di depan (prefetch) dan di-cache, jadi jeda antar-lagu ~1.4 detik, bukan ~6 detik.
