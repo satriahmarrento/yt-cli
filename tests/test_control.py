@@ -33,6 +33,8 @@ class FakePlayer:
             self.props["pause"] = not self.props["pause"]
         elif args[:2] == ("set_property", "pause"):
             self.props["pause"] = bool(args[2])
+        elif args[:2] == ("set_property", "mute"):
+            self.props["mute"] = bool(args[2])
         return True
 
 
@@ -56,7 +58,8 @@ class ControlServerTests(unittest.TestCase):
             base = f"http://127.0.0.1:{server.server_port}"
             page = urllib.request.urlopen(base + "/").read().decode()
             for marker in ("toggle", "prev", "next", "like", "dislike", "ban",
-                           "mediaSession", "setActionHandler", "MediaMetadata", "/art/"):
+                           "mediaSession", "setActionHandler", "MediaMetadata",
+                           "/art/", "/stream/", "id=\"audio\""):
                 self.assertIn(marker, page)
 
             state = json.loads(urllib.request.urlopen(base + "/state").read())
@@ -73,6 +76,9 @@ class ControlServerTests(unittest.TestCase):
 
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(base + "/action/nope")
+            caught.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + "/stream/abc123")
             caught.exception.close()
         finally:
             server.shutdown()
@@ -107,6 +113,11 @@ class RadioControlTests(unittest.TestCase):
         self.assertEqual(self.player.commands[-1], ("playlist-prev", "force"))
         self.control.action("stop")
         self.assertEqual(self.player.commands[-1], ("quit",))
+
+    def test_browser_audio_mutes_mpv(self):
+        self.control.action("browser-audio")
+        self.assertEqual(self.player.commands[-1], ("set_property", "mute", True))
+        self.assertTrue(self.player.props["mute"])
 
     def test_like_and_ban_feedback(self):
         with mock.patch.object(ytm_radio.prefs, "log_event") as log_event:

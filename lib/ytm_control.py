@@ -1,23 +1,11 @@
 #!/usr/bin/env python3
 """Loopback web remote for the running ytra radio (phone-friendly controls)."""
-import base64
 import json
 import re
-import struct
 import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-
-def _silence_uri():
-    """A short silent WAV keeps Chrome's media notification alive while mpv plays."""
-    rate, samples = 8000, 2000
-    data = b"\x80" * samples
-    header = (b"RIFF" + struct.pack("<I", 36 + samples) + b"WAVEfmt "
-              + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate, 1, 8)
-              + b"data" + struct.pack("<I", samples))
-    return "data:audio/wav;base64," + base64.b64encode(header + data).decode()
 
 
 PAGE = r"""<!doctype html>
@@ -105,6 +93,23 @@ body.is-paused .dot { background: var(--muted); box-shadow: 0 0 0 4px oklch(76% 
 .cover-fallback svg { width: 34%; height: 34%; opacity: .55; }
 .cover { position: relative; width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity .24s ease; }
 .cover.loaded { opacity: 1; }
+.gate {
+  position: absolute; inset: 0; border: 0; padding: 24px;
+  background: linear-gradient(180deg, oklch(10% 0.02 268 / .42), oklch(8% 0.02 268 / .82));
+  color: var(--text); font: inherit; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  text-align: center;
+}
+.gate.hidden { display: none; }
+.gate:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
+.gate-play {
+  width: 70px; height: 70px; border-radius: 50%; background: var(--accent); color: var(--accent-ink);
+  display: grid; place-items: center; box-shadow: 0 14px 34px oklch(3% 0 0 / .45);
+}
+.gate-play .icon { width: 30px; height: 30px; }
+.gate strong { font-size: 1.05rem; font-weight: 700; display: block; }
+.gate small { display: block; margin-top: 5px; color: var(--muted); font-size: .79rem; line-height: 1.35; }
+#audio { display: none; }
 .track { text-align: center; display: flex; flex-direction: column; gap: 5px; min-height: 72px; }
 .title {
   margin: 0;
@@ -217,6 +222,10 @@ body.empty .transport button, body.empty .feedback button { opacity: .42; pointe
   <div class="cover-wrap">
     <div class="cover-fallback" aria-hidden="true"><svg class="icon"><use href="#i-note"/></svg></div>
     <img class="cover" id="cover" alt="" width="512" height="512" decoding="async">
+    <button class="gate" id="gate" type="button">
+      <span class="gate-play"><svg class="icon"><use href="#i-play"/></svg></span>
+      <span><strong>Putar di browser</strong><small>Sekali tap untuk memutar audio di halaman ini dan mengaktifkan kontrol notifikasi Chrome</small></span>
+    </button>
   </div>
 
   <section class="track" aria-live="polite">
@@ -243,28 +252,17 @@ body.empty .transport button, body.empty .feedback button { opacity: .42; pointe
 
   <div class="footer"><button id="stop" type="button">Hentikan radio</button></div>
   <div id="toast" role="status" aria-live="polite"></div>
+  <audio id="audio" preload="auto"></audio>
 </main>
 
 <script>
-const SILENCE = "__SILENCE__";
 const $ = (id) => document.getElementById(id);
 const fmt = (sec) => { sec = Math.max(0, Math.floor(Number(sec) || 0)); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
-
-let busy = false, stopped = false, lastId = "", mediaTrackId = "", toastTimer, stopTimer;
-let mediaArmed = false;
+const audio = $("audio");
 const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
-const keepAlive = new Audio(SILENCE);
-keepAlive.loop = true;
-keepAlive.preload = "auto";
-keepAlive.volume = 0.01;
 
-async function armMedia() {
-  if (mediaArmed) return;
-  try { await keepAlive.play(); mediaArmed = true; } catch (e) {}
-}
-armMedia();
-document.addEventListener("pointerdown", armMedia, { once: true, passive: true });
-document.addEventListener("keydown", armMedia, { once: true });
+let busy = false, stopped = false, audioReady = false, audioTrackId = "";
+let lastId = "", mediaTrackId = "", lastState = null, toastTimer, stopTimer;
 
 function toast(msg) {
   $("toast").textContent = msg;
@@ -276,6 +274,59 @@ function setIcon(button, symbol) {
   const use = button.querySelector("use");
   if (use) use.setAttribute("href", "#" + symbol);
 }
+async function fetchState() {
+  try {
+    const r = await fetch("/state", { cache: "no-store" });
+    return await r.json();
+  } catch (e) { return null; }
+}
+
+function syncAudio(s, forceSeek) {
+  if (!audioReady || !s || !s.id) return;
+  const paused = Boolean(s.paused);
+  if (s.id !== audioTrackId) {
+    audioTrackId = s.id;
+    const seekTo = Number(s.position) || 0;
+    const wantPlay = !paused;
+    audio.src = "/stream/" + encodeURIComponent(s.id);
+    audio.load();
+    audio.addEventListener("loadedmetadata", () => {
+      if (seekTo > 0 && (!audio.duration || seekTo < audio.duration - 0.5)) {
+        try { audio.currentTime = seekTo; } catch (e) {}
+      }
+      if (wantPlay) audio.play().catch(() => {});
+    }, { once: true });
+    return;
+  }
+  if (forceSeek) {
+    const pos = Number(s.position) || 0;
+    if (pos > 0 && (!audio.duration || pos < audio.duration - 0.5)) {
+      try { audio.currentTime = pos; } catch (e) {}
+    }
+  }
+  if (paused) {
+    if (!audio.paused) audio.pause();
+  } else {
+    if (audio.paused) audio.play().catch(() => {});
+    const pos = Number(s.position) || 0;
+    if (audio.duration && Math.abs(audio.currentTime - pos) > 3) {
+      try { audio.currentTime = Math.min(pos, Math.max(0, audio.duration - 0.2)); } catch (e) {}
+    }
+  }
+}
+
+async function enableBrowserAudio() {
+  if (audioReady || stopped) return;
+  const s = lastState || await fetchState();
+  if (!s || !s.id) { toast("Belum ada lagu yang diputar"); return; }
+  try { await fetch("/action/browser-audio", { cache: "no-store" }); } catch (e) {}
+  audioReady = true;
+  $("gate").classList.add("hidden");
+  syncAudio(s, true);
+  audio.play().catch(() => {});
+  refresh();
+}
+
 async function act(name) {
   if (busy || stopped) return;
   busy = true;
@@ -285,8 +336,11 @@ async function act(name) {
     if (j && j.message) toast(j.message);
     if (name === "stop" && j && j.ok !== false) {
       stopped = true;
-      keepAlive.pause();
-      mediaArmed = false;
+      audioReady = false;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      audioTrackId = "";
       if (ms) { ms.metadata = null; ms.playbackState = "none"; }
       $("status").textContent = "Berhenti";
       $("title").textContent = "Radio dihentikan";
@@ -298,6 +352,7 @@ async function act(name) {
   } catch (e) { toast("Koneksi terputus"); }
   setTimeout(() => { busy = false; }, 140);
 }
+
 function updateArtwork(id) {
   if (id === lastId) return;
   lastId = id;
@@ -315,60 +370,66 @@ function updateArtwork(id) {
   cover.onerror = () => cover.classList.remove("loaded");
   cover.src = src;
 }
+
 async function refresh() {
   if (stopped) return;
-  try {
-    const r = await fetch("/state", { cache: "no-store" });
-    const s = await r.json();
-    const paused = Boolean(s.paused);
-    $("title").textContent = s.title || "Tidak ada lagu";
-    $("artist").textContent = s.artist || "";
-    $("status").textContent = paused ? "Dijeda" : "Memutar";
-    $("toggle").setAttribute("aria-label", paused ? "Putar" : "Jeda");
-    setIcon($("toggle"), paused ? "i-play" : "i-pause");
-    document.body.classList.toggle("is-paused", paused);
-    document.body.classList.toggle("empty", !s.id);
-    document.title = s.title ? s.title + " · ytra" : "ytra";
-    updateArtwork(s.id || "");
+  const s = await fetchState();
+  if (!s) return;
+  lastState = s;
+  const paused = Boolean(s.paused);
+  $("title").textContent = s.title || "Tidak ada lagu";
+  $("artist").textContent = s.artist || "";
+  $("status").textContent = paused ? "Dijeda" : "Memutar";
+  $("toggle").setAttribute("aria-label", paused ? "Putar" : "Jeda");
+  setIcon($("toggle"), paused ? "i-play" : "i-pause");
+  document.body.classList.toggle("is-paused", paused);
+  document.body.classList.toggle("empty", !s.id);
+  document.title = s.title ? s.title + " · ytra" : "ytra";
+  updateArtwork(s.id || "");
+  syncAudio(s, false);
 
-    const duration = Number(s.duration) || 0;
-    const position = Number(s.position) || 0;
-    const progress = $("progress");
-    progress.value = duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0;
-    $("pos").textContent = fmt(position);
-    $("dur").textContent = fmt(duration);
+  const duration = Number(s.duration) || 0;
+  const position = Number(s.position) || 0;
+  $("progress").value = duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0;
+  $("pos").textContent = fmt(position);
+  $("dur").textContent = fmt(duration);
 
-    if (ms) {
-      if (s.id && s.id !== mediaTrackId && typeof MediaMetadata !== "undefined") {
-        mediaTrackId = s.id;
-        const art = location.origin + "/art/" + encodeURIComponent(s.id) + ".jpg";
-        ms.metadata = new MediaMetadata({
-          title: s.title || "ytra",
-          artist: s.artist || "",
-          album: "ytra",
-          artwork: [{ src: art, sizes: "512x512", type: "image/jpeg" }]
-        });
-      }
-      ms.playbackState = paused ? "paused" : "playing";
-      if (duration > 0 && position <= duration) {
-        try { ms.setPositionState({ duration, position, playbackRate: 1 }); } catch (e) {}
-      }
+  if (ms && audioReady) {
+    if (s.id && s.id !== mediaTrackId && typeof MediaMetadata !== "undefined") {
+      mediaTrackId = s.id;
+      const art = location.origin + "/art/" + encodeURIComponent(s.id) + ".jpg";
+      ms.metadata = new MediaMetadata({
+        title: s.title || "ytra",
+        artist: s.artist || "",
+        album: "ytra",
+        artwork: [{ src: art, sizes: "512x512", type: "image/jpeg" }]
+      });
     }
-  } catch (e) {}
+    ms.playbackState = paused ? "paused" : "playing";
+    if (duration > 0 && position <= duration) {
+      try { ms.setPositionState({ duration, position, playbackRate: 1 }); } catch (e) {}
+    }
+  }
+}
+
+function requireAudio(then) {
+  if (!audioReady) { enableBrowserAudio(); return; }
+  then();
 }
 
 if (ms) {
   const bind = (action, handler) => { try { ms.setActionHandler(action, handler); } catch (e) {} };
-  bind("play", () => act("play"));
-  bind("pause", () => act("pause"));
-  bind("previoustrack", () => act("prev"));
-  bind("nexttrack", () => act("next"));
+  bind("play", () => requireAudio(() => { audio.play().catch(() => {}); act("play"); }));
+  bind("pause", () => requireAudio(() => { audio.pause(); act("pause"); }));
+  bind("previoustrack", () => requireAudio(() => act("prev")));
+  bind("nexttrack", () => requireAudio(() => act("next")));
   bind("stop", () => act("stop"));
 }
 
-$("prev").onclick = () => act("prev");
-$("toggle").onclick = () => act("toggle");
-$("next").onclick = () => act("next");
+$("gate").onclick = enableBrowserAudio;
+$("prev").onclick = () => requireAudio(() => act("prev"));
+$("toggle").onclick = () => requireAudio(() => act("toggle"));
+$("next").onclick = () => requireAudio(() => act("next"));
 $("like").onclick = () => act("like");
 $("dislike").onclick = () => act("dislike");
 $("ban").onclick = () => act("ban");
@@ -386,15 +447,17 @@ $("stop").onclick = () => {
   btn.classList.remove("armed");
   act("stop");
 };
+audio.addEventListener("ended", () => refresh());
+audio.addEventListener("error", () => { if (audioReady) toast("Gagal memuat audio di browser"); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 refresh();
 setInterval(refresh, 1000);
 </script>
 </body>
 </html>
-""".replace("__SILENCE__", _silence_uri())
+"""
 
-ACTIONS = {"toggle", "play", "pause", "next", "prev", "like", "dislike", "skip", "ban", "stop"}
+ACTIONS = {"toggle", "play", "pause", "next", "prev", "like", "dislike", "skip", "ban", "stop", "browser-audio"}
 ART_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 ART_CACHE = {}
 ART_LOCK = threading.Lock()
@@ -424,7 +487,7 @@ def fetch_art(video_id):
     return None
 
 
-def start_server(controller, host="127.0.0.1", port=8765):
+def start_server(controller, host="127.0.0.1", port=8765, resolver=None):
     """Start the loopback controller; falls back to a random free port."""
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -445,6 +508,56 @@ def start_server(controller, host="127.0.0.1", port=8765):
             except OSError:
                 pass
 
+        def _proxy_stream(self, video_id):
+            """Relay real audio to the browser so Chrome creates a media session."""
+            if resolver is None or not ART_RE.match(video_id):
+                self._send(404, "not found", "text/plain; charset=utf-8")
+                return
+            try:
+                url, _meta = resolver(video_id)
+            except Exception:
+                url = None
+            if not url:
+                self._send(404, "no stream", "text/plain; charset=utf-8")
+                return
+            headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
+            rng = self.headers.get("Range")
+            if rng:
+                headers["Range"] = rng
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                upstream = urllib.request.urlopen(req, timeout=25)
+            except urllib.error.HTTPError as exc:
+                self._send(exc.code, "upstream error", "text/plain; charset=utf-8")
+                return
+            except Exception:
+                self._send(502, "upstream unreachable", "text/plain; charset=utf-8")
+                return
+            try:
+                with upstream:
+                    self.send_response(upstream.status)
+                    self.send_header("Content-Type",
+                                     upstream.headers.get("Content-Type", "audio/webm"))
+                    length = upstream.headers.get("Content-Length")
+                    if length:
+                        self.send_header("Content-Length", length)
+                    crange = upstream.headers.get("Content-Range")
+                    if crange:
+                        self.send_header("Content-Range", crange)
+                    self.send_header("Accept-Ranges",
+                                     upstream.headers.get("Accept-Ranges", "bytes"))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    while True:
+                        chunk = upstream.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             try:
@@ -453,6 +566,8 @@ def start_server(controller, host="127.0.0.1", port=8765):
                 elif path == "/state":
                     self._send(200, json.dumps(controller.state()),
                                "application/json; charset=utf-8")
+                elif path.startswith("/stream/"):
+                    self._proxy_stream(path[len("/stream/"):])
                 elif path.startswith("/art/"):
                     video_id = path[5:]
                     if video_id.endswith(".jpg"):

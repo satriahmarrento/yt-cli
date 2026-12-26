@@ -565,7 +565,7 @@ def label_for(track):
 
 class RadioControl:
     """Adapter between the phone web remote and the active mpv playlist."""
-    ACTIONS = ("toggle", "play", "pause", "next", "prev", "like", "dislike", "skip", "ban", "stop")
+    ACTIONS = ("toggle", "play", "pause", "next", "prev", "like", "dislike", "skip", "ban", "stop", "browser-audio")
 
     def __init__(self, player, entries, entries_lock):
         self.player = player
@@ -604,6 +604,11 @@ class RadioControl:
             return {"ok": True}
         if name in ("play", "pause"):
             self.player.command("set_property", "pause", name == "pause")
+            return {"ok": True}
+        if name == "browser-audio":
+            # The browser plays the audible copy so Chrome shows media controls;
+            # mpv stays as the queue/timeline engine without sound.
+            self.player.command("set_property", "mute", True)
             return {"ok": True}
         if name == "next":
             self.player.command("playlist-next", "force")
@@ -787,7 +792,7 @@ def main():
         control = RadioControl(player, entries, entries_lock)
         try:
             port = int(os.environ.get("YTM_CONTROL_PORT", "8765"))
-            server = ytm_control.start_server(control, port=port)
+            server = ytm_control.start_server(control, port=port, resolver=resolve_track)
             control_url = f"http://127.0.0.1:{server.server_port}"
             write_control_url(control_url)
             print(f"📱 Kontrol HP: {control_url}", flush=True)
